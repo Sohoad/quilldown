@@ -3,3 +3,5 @@
 /Quilldown-data
 **/*.rs.bk
 *.pdb
+
+.workbuddy-ai/
