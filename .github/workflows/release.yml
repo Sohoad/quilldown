@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test core library
+        run: cargo test --lib
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package portable folder
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $name = "Quilldown-v$version-windows-x64-portable"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target/release/quilldown.exe "$dir/quilldown.exe"
+          Copy-Item README.md, LICENSE "$dir/"
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          Copy-Item target/release/quilldown.exe "dist/Quilldown-v$version-windows-x64.exe"
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Quilldown v${{ env.VERSION }}"
+          generate_release_notes: true
+          files: |
+            dist/Quilldown-v${{ env.VERSION }}-windows-x64-portable.zip
+            dist/Quilldown-v${{ env.VERSION }}-windows-x64.exe
