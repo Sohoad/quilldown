@@ -45,6 +45,7 @@ jobs:
         with:
           name: "Quilldown v${{ env.VERSION }}"
           generate_release_notes: true
+          overwrite_files: true
           files: |
             dist/Quilldown-v${{ env.VERSION }}-windows-x64-portable.zip
             dist/Quilldown-v${{ env.VERSION }}-windows-x64.exe
