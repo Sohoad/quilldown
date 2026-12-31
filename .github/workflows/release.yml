@@ -27,6 +27,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Pack executable with UPX
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip" -OutFile upx.zip
+          Expand-Archive upx.zip -DestinationPath upx-tool -Force
+          $upx = (Get-ChildItem upx-tool -Recurse -Filter upx.exe | Select-Object -First 1).FullName
+          & $upx --best --lzma -q target/release/quilldown.exe
+          if ($LASTEXITCODE -ne 0) { throw "UPX packing failed" }
+          Write-Output ("packed size: " + (Get-Item target/release/quilldown.exe).Length)
+
       - name: Package portable folder
         shell: pwsh
         run: |

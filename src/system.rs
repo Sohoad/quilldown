@@ -170,6 +170,306 @@ pub fn refresh_registrations(auto_start: bool, context_menu: bool) {
     }
 }
 
+/// A failed HTTP request. `status` is `Some` when a server answered with an
+/// HTTP error, `None` for transport failures.
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl HttpError {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// Minimal blocking HTTPS GET built on Windows' own WinHTTP stack.
+///
+/// Using the OS client keeps the portable executable small (no TLS stack or
+/// async runtime is bundled), honours the system proxy, and follows redirects
+/// such as GitHub's release-asset redirect to its CDN.
+#[cfg(windows)]
+fn winhttp_get(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+) -> Result<Vec<u8>, HttpError> {
+    use std::ptr;
+    use windows_sys::Win32::Networking::WinHttp::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(HttpError::transport("仅支持 http/https 链接"));
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    if host.is_empty() {
+        return Err(HttpError::transport("链接缺少主机名"));
+    }
+
+    unsafe {
+        let agent = wide(&format!("Quilldown/{}", crate::VERSION));
+        let mut session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        );
+        if session.is_null() {
+            session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+        }
+        if session.is_null() {
+            return Err(HttpError::transport("无法初始化系统网络组件"));
+        }
+        let _ = WinHttpSetTimeouts(session, timeout_secs as i32 * 1000, timeout_secs as i32 * 1000, timeout_secs as i32 * 1000, timeout_secs as i32 * 1000);
+
+        struct Session(*mut core::ffi::c_void);
+        impl Drop for Session {
+            fn drop(&mut self) {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+        let session = Session(session);
+
+        let host_w = wide(host);
+        let connect = WinHttpConnect(session.0, host_w.as_ptr(), if secure { 443 } else { 80 }, 0);
+        if connect.is_null() {
+            return Err(HttpError::transport("无法连接服务器"));
+        }
+        struct Handle(*mut core::ffi::c_void);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+        let connect = Handle(connect);
+
+        let verb = wide("GET");
+        let path_w = wide(&path);
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+        let request = WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        );
+        if request.is_null() {
+            return Err(HttpError::transport("无法创建网络请求"));
+        }
+        let request = Handle(request);
+
+        // Follow redirects automatically, including across hosts.
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let _ = WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &policy as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let mut header_text = String::new();
+        for (k, v) in headers {
+            header_text.push_str(k);
+            header_text.push_str(": ");
+            header_text.push_str(v);
+            header_text.push_str("\r\n");
+        }
+        let headers_w: Vec<u16> = header_text.encode_utf16().collect();
+        let ok = WinHttpSendRequest(
+            request.0,
+            if headers_w.is_empty() { ptr::null() } else { headers_w.as_ptr() },
+            headers_w.len() as u32,
+            ptr::null(),
+            0,
+            0,
+            0,
+        );
+        if ok == 0 {
+            return Err(HttpError::transport(format!("发送请求失败（错误 {}）", std::io::Error::last_os_error().raw_os_error().unwrap_or(0))));
+        }
+        if WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0 {
+            return Err(HttpError::transport("接收响应失败，请检查网络或代理"));
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            &mut status as *mut u32 as *mut core::ffi::c_void,
+            &mut status_len,
+            ptr::null_mut(),
+        ) != 0
+            && !(200..300).contains(&status)
+        {
+            // Read a little of the error body so callers can explain *why*
+            // GitHub refused the request (rate limit, missing agent, ...).
+            let mut snippet = Vec::new();
+            loop {
+                let mut available: u32 = 0;
+                if WinHttpQueryDataAvailable(request.0, &mut available) == 0 || available == 0 {
+                    break;
+                }
+                let want = available.min(2048) as usize;
+                let start = snippet.len();
+                snippet.resize(start + want, 0);
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    request.0,
+                    snippet[start..].as_mut_ptr() as *mut core::ffi::c_void,
+                    want as u32,
+                    &mut read,
+                ) == 0
+                    || read == 0
+                {
+                    snippet.truncate(start);
+                    break;
+                }
+                snippet.truncate(start + read as usize);
+                if snippet.len() >= 2048 {
+                    break;
+                }
+            }
+            let detail: String = String::from_utf8_lossy(&snippet)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(240)
+                .collect();
+            return Err(HttpError {
+                status: Some(status as u16),
+                message: if detail.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {detail}")
+                },
+            });
+        }
+
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let mut available: u32 = 0;
+            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
+                return Err(HttpError::transport("读取响应失败"));
+            }
+            if available == 0 {
+                break;
+            }
+            let start = body.len();
+            body.resize(start + available as usize, 0);
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                request.0,
+                body[start..].as_mut_ptr() as *mut core::ffi::c_void,
+                available,
+                &mut read,
+            ) == 0
+            {
+                return Err(HttpError::transport("读取响应失败"));
+            }
+            body.truncate(start + read as usize);
+            if read == 0 {
+                break;
+            }
+            if body.len() > 128 * 1024 * 1024 {
+                return Err(HttpError::transport("响应体积过大"));
+            }
+        }
+        Ok(body)
+    }
+}
+
+/// Fallback for networks where the WinHTTP egress is rate-limited (shared
+/// proxy/IP) but Windows' bundled `curl.exe` goes through a different route.
+/// `curl.exe` ships with Windows 10 1803+ and adds no bytes to our binary.
+#[cfg(windows)]
+fn curl_get(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+) -> Result<Vec<u8>, HttpError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let curl = std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32").join("curl.exe"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("curl.exe"));
+    let mut cmd = std::process::Command::new(curl);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-sS", "-L", "--max-time", &timeout_secs.to_string()]);
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        cmd.args(["-A", &format!("Quilldown/{}", crate::VERSION)]);
+    }
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    cmd.arg(url);
+    let output = cmd.output().map_err(|e| HttpError::transport(format!("curl 不可用：{e}")))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let code = output
+            .status
+            .code()
+            .and_then(|c| if c == 22 { Some(403) } else { None });
+        Err(HttpError {
+            status: code,
+            message: err.chars().filter(|c| !c.is_control()).take(200).collect(),
+        })
+    }
+}
+
+/// Blocking HTTPS GET. Uses Windows' WinHTTP first; if that path is refused
+/// (typically a rate-limited shared egress IP), retries with bundled curl.exe.
+#[cfg(windows)]
+pub fn http_get(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_secs: u32,
+) -> Result<Vec<u8>, HttpError> {
+    match winhttp_get(url, headers, timeout_secs) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.status == Some(404) => Err(e),
+        Err(win_err) => match curl_get(url, headers, timeout_secs) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Err(win_err),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn http_get(
+    _url: &str,
+    _headers: &[(&str, &str)],
+    _timeout_secs: u32,
+) -> Result<Vec<u8>, HttpError> {
+    Err(HttpError::transport("当前平台不支持内置网络请求"))
+}
+
 /// Open a URL in the user's default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]

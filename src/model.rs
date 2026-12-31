@@ -29,7 +29,7 @@ pub struct AppModel {
 }
 
 fn now_label() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    "刚刚".to_string()
 }
 
 impl AppModel {
@@ -136,12 +136,7 @@ impl AppModel {
         cx.notify();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(18))
-                .build()
-                .map_err(|e| format!("无法初始化网络请求：{e}"))
-                .and_then(|client| updater::check_official_blocking(&client));
-            let _ = tx.send(result);
+            let _ = tx.send(updater::check_official());
         });
         cx.spawn(async move |this, cx| {
             loop {
@@ -190,12 +185,7 @@ impl AppModel {
         let info_for_thread = info.clone();
         let dir = settings::updates_dir();
         std::thread::spawn(move || {
-            let result = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(300))
-                .build()
-                .map_err(|e| format!("无法初始化网络请求：{e}"))
-                .and_then(|client| updater::download_update_blocking(&client, &info_for_thread, &dir));
-            let _ = tx.send(result);
+            let _ = tx.send(updater::download_update_asset(&info_for_thread, &dir));
         });
         cx.spawn(async move |this, cx| {
             loop {

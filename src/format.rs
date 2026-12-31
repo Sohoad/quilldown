@@ -384,6 +384,264 @@ fn parse_delimited(text: &str, delimiter: char, max_rows: usize) -> Vec<Vec<Stri
     rows
 }
 
+/// Target size for one preview chunk of a large document. Keeping chunks
+/// small bounds the number of table rows / inline runs a single layout pass
+/// has to measure, so opening or scrolling a preview stays responsive.
+pub const PREVIEW_CHUNK_BYTES: usize = 20_000;
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let ch = t.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let n = t.chars().take_while(|c| *c == ch).count();
+    if n >= 3 {
+        Some((ch, n))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(line: &str, ch: char, n: usize) -> bool {
+    let t = line.trim();
+    if !t.starts_with(&ch.to_string().repeat(n)) {
+        return false;
+    }
+    t.chars().all(|c| c == ch)
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.contains('-') {
+        return false;
+    }
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    let mut cells = 0usize;
+    for cell in t.split('|') {
+        let c = cell.trim();
+        if c.is_empty() || !c.contains('-') || !c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ') {
+            return false;
+        }
+        cells += 1;
+    }
+    cells >= 1
+}
+
+fn is_table_start(lines: &[&str], i: usize) -> bool {
+    i + 1 < lines.len()
+        && lines[i].contains('|')
+        && !lines[i].trim().is_empty()
+        && is_table_separator(lines[i + 1])
+}
+
+fn is_table_row(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && t.contains('|') && fence_marker(line).is_none()
+}
+
+fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(64);
+    let body = line.trim_end_matches(['\r', '\n']);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < body.len() {
+        let mut end = (start + max).min(body.len());
+        while end > start && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = body[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(body.len());
+        }
+        let mut piece = String::from(&body[start..end]);
+        piece.push('\n');
+        out.push(piece);
+        start = end;
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Split Markdown into preview-sized chunks without breaking tables, fenced
+/// code blocks or multi-byte characters.
+///
+/// - Tables longer than a chunk are divided by rows, repeating the header and
+///   separator so every piece is still a valid table.
+/// - Fenced code blocks that cross a boundary are closed and reopened with the
+///   same info string.
+/// - A single enormous line is cut at character boundaries.
+pub fn chunk_markdown(text: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(1024);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut fence: Option<(char, usize, String)> = None;
+    let mut i = 0usize;
+
+    macro_rules! flush {
+        () => {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+        };
+    }
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        if fence.is_none() && is_table_start(&lines, i) {
+            let header = lines[i];
+            let sep = lines[i + 1];
+            let mut j = i + 2;
+            let mut rows: Vec<&str> = Vec::new();
+            while j < lines.len() && is_table_row(lines[j]) {
+                rows.push(lines[j]);
+                j += 1;
+            }
+            if !rows.is_empty() {
+                flush!();
+                let mut k = 0usize;
+                let budget = max.max(header.len() + sep.len() + 512);
+                while k < rows.len() {
+                    let mut sub = String::new();
+                    sub.push_str(header);
+                    sub.push_str(sep);
+                    let mut count = 0usize;
+                    while k < rows.len() && count < 80 {
+                        let row = rows[k];
+                        let row_len = row.len() + usize::from(!row.ends_with('\n'));
+                        if count > 0 && sub.len() + row_len > budget {
+                            break;
+                        }
+                        if count == 0 && row_len > budget && row_len > budget + 256 {
+                            // A single pathological row: split it so layout stays bounded.
+                            break;
+                        }
+                        sub.push_str(row);
+                        if !row.ends_with('\n') {
+                            sub.push('\n');
+                        }
+                        k += 1;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        let row = rows[k];
+                        k += 1;
+                        for part in split_long_line(row, budget.saturating_sub(header.len() + sep.len())) {
+                            let mut piece = String::new();
+                            piece.push_str(header);
+                            piece.push_str(sep);
+                            piece.push_str(&part);
+                            chunks.push(piece);
+                        }
+                    } else {
+                        sub.push('\n');
+                        chunks.push(sub);
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        if let Some((ch, n, open_line)) = fence.clone() {
+            if is_closing_fence(line, ch, n) {
+                cur.push_str(line);
+                fence = None;
+                i += 1;
+                continue;
+            }
+            if cur.len() + line.len() > max && !cur.is_empty() {
+                cur.push_str(&ch.to_string().repeat(n));
+                cur.push('\n');
+                flush!();
+                cur.push_str(&open_line);
+                cur.push('\n');
+            }
+            cur.push_str(line);
+            i += 1;
+            continue;
+        }
+
+        if let Some((ch, n)) = fence_marker(line) {
+            if cur.len() + line.len() > max && !cur.is_empty() {
+                flush!();
+            }
+            let open = line.trim_end().to_string();
+            cur.push_str(line);
+            if !line.ends_with('\n') {
+                cur.push('\n');
+            }
+            fence = Some((ch, n, open));
+            i += 1;
+            continue;
+        }
+
+        if line.len() > max {
+            flush!();
+            for part in split_long_line(line, max) {
+                chunks.push(part);
+            }
+            i += 1;
+            continue;
+        }
+        if cur.len() + line.len() > max && !cur.is_empty() {
+            flush!();
+        }
+        cur.push_str(line);
+        i += 1;
+    }
+    flush!();
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+/// Split plain text into line-aligned chunks, cutting pathologically long
+/// lines at character boundaries.
+pub fn chunk_lines(text: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(1024);
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in text.split_inclusive('\n') {
+        if line.len() > max {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            chunks.extend(split_long_line(line, max));
+            continue;
+        }
+        if cur.len() + line.len() > max && !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+/// Split a large code/config/log body into independently fenced code blocks.
+pub fn chunk_fenced_code(lang: &str, text: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(1024) / 2;
+    chunk_lines(text, max)
+        .into_iter()
+        .map(|piece| fenced_code(lang, &piece))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,4 +705,58 @@ mod tests {
         assert_eq!(fmt, PreviewFormat::Markdown);
         assert!(src.starts_with("```rust\n"));
     }
+    #[test]
+    fn huge_table_is_split_with_repeated_header() {
+        let mut md = String::from("# 清单\n\n| 键名 | 说明 |\n| --- | --- |\n");
+        for i in 0..300 {
+            md.push_str(&format!("| key_{i} | 说明文字 {i} |\n"));
+        }
+        let chunks = chunk_markdown(&md, 2048);
+        assert!(chunks.len() > 3);
+        for c in &chunks {
+            if c.contains("key_") {
+                assert!(c.contains("| 键名 | 说明 |"));
+                assert!(c.contains("| --- | --- |"));
+                assert!(c.len() <= 2600, "chunk too large: {}", c.len());
+            }
+        }
+        let total_keys: usize = chunks.iter().map(|c| c.matches("| key_").count()).sum();
+        assert_eq!(total_keys, 300);
+    }
+
+    #[test]
+    fn fenced_code_is_closed_and_reopened_across_chunks() {
+        let mut md = String::from("```rust\n");
+        for i in 0..200 {
+            md.push_str(&format!("let value_{i} = {i};\n"));
+        }
+        md.push_str("```\n");
+        let chunks = chunk_markdown(&md, 1024);
+        assert!(chunks.len() > 2);
+        for c in &chunks {
+            assert!(c.starts_with("```rust\n"));
+            assert!(c.trim_end().ends_with("```"));
+        }
+    }
+
+    #[test]
+    fn long_single_line_is_cut_on_char_boundaries() {
+        let line = "中".repeat(1000) + "\n";
+        let chunks = chunk_lines(&line, 1024);
+        assert!(chunks.len() > 2);
+        for c in &chunks {
+            assert!(c.len() <= 1024);
+            assert!(std::str::from_utf8(c.as_bytes()).is_ok());
+        }
+        assert_eq!(chunks.concat().matches('中').count(), 1000);
+    }
+
+    #[test]
+    fn small_markdown_stays_in_one_chunk() {
+        let md = "# 标题\n\n正文\n";
+        let chunks = chunk_markdown(md, 4096);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], md);
+    }
+
 }

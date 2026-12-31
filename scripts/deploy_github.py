@@ -15,7 +15,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OWNER = "Sohoad"
 REPO = "quilldown"
-VERSION = "0.1.0"
+def _cargo_version():
+    import re
+
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    return m.group(1)
+
+
+VERSION = _cargo_version()
 TAG = f"v{VERSION}"
 ASSETS = [
     ROOT / "dist" / f"Quilldown-v{VERSION}-windows-x64-portable.zip",

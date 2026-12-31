@@ -50,6 +50,10 @@ pub struct Document {
     /// Large documents open in source-first mode and only build the full
     /// preview when the user actually shows it.
     pub preview_loaded: bool,
+    /// Preview source split into layout-friendly chunks for large documents.
+    pub preview_chunks: Vec<String>,
+    pub preview_chunk: usize,
+    pub chunked_preview: bool,
     pub preview_pending: bool,
     pub last_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -108,17 +112,10 @@ impl Document {
         let initial_stats = stats::stats(text);
         let hash = hash_text(text);
         let is_large = bytes >= LARGE_FILE_BYTES;
-        // Large files are seeded with only the opening 32 KiB. The full
-        // preview is built on demand the first time the preview pane opens.
-        let seed: &str = if is_large {
-            let mut end = bytes.min(32 * 1024);
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            &text[..end]
-        } else {
-            text
-        };
+        // Large files do not pay for a preview until the user opens one:
+        // a single table with thousands of rows can take seconds to lay out,
+        // so the preview starts empty and is built on demand.
+        let seed: &str = if is_large { "" } else { text };
         let (preview_format, preview_src) = format::preview_source(kind, path.as_deref(), seed);
         let preview_loaded = !is_large;
         let language = kind.language(path.as_deref());
@@ -131,7 +128,7 @@ impl Document {
                 let mut editor_state = EditorState::new(window, cx)
                     .default_value(text.to_string())
                     .language(language)
-                    .soft_wrap(word_wrap)
+                    .soft_wrap(word_wrap && !is_large)
                     .tab_size(TabSize {
                         tab_size: 2,
                         hard_tabs: false,
@@ -176,6 +173,9 @@ impl Document {
                 is_large,
                 is_huge: bytes >= HUGE_FILE_BYTES,
                 preview_loaded,
+                preview_chunks: Vec::new(),
+                preview_chunk: 0,
+                chunked_preview: false,
                 preview_pending: false,
                 last_error: None,
                 _subscriptions: vec![sub],
@@ -237,7 +237,32 @@ impl Document {
     }
 
     fn push_preview(&mut self, text: &str, cx: &mut Context<Self>) {
-        let (fmt, source) = format::preview_source(self.kind, self.path.as_deref(), text);
+        let path = self.path.clone();
+        let (fmt, chunks, chunked) = if self.is_large {
+            let (fmt, full) = format::preview_source(self.kind, path.as_deref(), text);
+            let chunks = match self.kind {
+                DocKind::Markdown | DocKind::Mdx | DocKind::PlainText => {
+                    format::chunk_markdown(text, format::PREVIEW_CHUNK_BYTES)
+                }
+                DocKind::Html => format::chunk_lines(text, format::PREVIEW_CHUNK_BYTES),
+                DocKind::Code | DocKind::Config | DocKind::Log => format::chunk_fenced_code(
+                    self.kind.language(path.as_deref()),
+                    text,
+                    format::PREVIEW_CHUNK_BYTES,
+                ),
+                DocKind::Csv => vec![full],
+            };
+            (fmt, chunks, true)
+        } else {
+            let (fmt, source) = format::preview_source(self.kind, path.as_deref(), text);
+            (fmt, vec![source], false)
+        };
+        self.preview_chunks = chunks;
+        self.chunked_preview = chunked;
+        if self.preview_chunk >= self.preview_chunks.len() {
+            self.preview_chunk = 0;
+        }
+        let source = self.preview_chunks.get(self.preview_chunk).cloned().unwrap_or_default();
         if fmt != self.preview_format {
             self.preview_format = fmt;
             self.preview = cx.new(|cx| {
@@ -254,6 +279,18 @@ impl Document {
         }
     }
 
+    /// Move to another preview chunk (large documents only), wrapping around.
+    pub fn step_preview_chunk(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.preview_chunks.len() <= 1 {
+            return;
+        }
+        let n = self.preview_chunks.len() as isize;
+        self.preview_chunk = (self.preview_chunk as isize + delta).rem_euclid(n) as usize;
+        let source = self.preview_chunks[self.preview_chunk].clone();
+        self.preview.update(cx, |state, cx| state.set_text(&source, cx));
+        cx.notify();
+    }
+
     pub fn apply_settings(&mut self, s: &AppSettings, window: &mut Window, cx: &mut Context<Self>) {
         let provider = if s.completion_enabled {
             Some(completion::provider())
@@ -261,7 +298,7 @@ impl Document {
             None
         };
         self.editor.update(cx, |editor, cx| {
-            editor.set_soft_wrap(s.word_wrap, window, cx);
+            editor.set_soft_wrap(s.word_wrap && !self.is_large, window, cx);
             editor.lsp_mut().completion_provider = provider;
             cx.notify();
         });

@@ -123,41 +123,37 @@ pub fn parse_release(json: &str, current: &str) -> Result<CheckOutcome, String> 
 }
 
 /// Query GitHub for the latest release and compare it with `current`.
-pub async fn check_for_update(
-    client: &reqwest::Client,
-    owner: &str,
-    repo: &str,
-    current: &str,
-) -> Result<CheckOutcome, String> {
-    let url = latest_release_url(owner, repo);
-    let response = client
-        .get(&url)
-        .header("User-Agent", format!("Quilldown/{current}"))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|e| format!("无法连接 GitHub：{e}"))?;
-    let status = response.status();
-    if status.as_u16() == 404 {
-        return Ok(CheckOutcome::NoRelease);
-    }
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err("GitHub API 请求过于频繁，请稍后再试".into());
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub 返回了错误状态：HTTP {}", status.as_u16()));
-    }
-    let body = response.text().await.map_err(|e| e.to_string())?;
-    parse_release(&body, current)
+///
+/// Runs on a worker thread: WinHTTP is blocking by design, so the UI thread
+/// never waits on it.
+pub fn check_official() -> Result<CheckOutcome, String> {
+    let url = latest_release_url(REPO_OWNER, REPO_NAME);
+    let user_agent = format!("Quilldown/{VERSION}");
+    let result = crate::system::http_get(
+        &url,
+        &[
+            ("User-Agent", user_agent.as_str()),
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ],
+        18,
+    );
+    let body = match result {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            return match e.status {
+                Some(404) => Ok(CheckOutcome::NoRelease),
+                Some(code @ (403 | 429)) => Err(format!("GitHub API 返回 HTTP {code}：{}（可能是请求过于频繁或网络代理限制）", e.message)),
+                Some(code) => Err(format!("GitHub 返回了错误状态：HTTP {code}")),
+                None => Err(format!("无法连接 GitHub：{}", e.message)),
+            };
+        }
+    };
+    parse_release(&body, VERSION)
 }
 
-/// Download the chosen asset into `updates_dir`, returning the saved path.
-pub async fn download_update(
-    client: &reqwest::Client,
-    release: &ReleaseInfo,
-    updates_dir: &Path,
-) -> Result<PathBuf, String> {
+/// Download the chosen release asset into `updates_dir`.
+pub fn download_update_asset(release: &ReleaseInfo, updates_dir: &Path) -> Result<PathBuf, String> {
     let url = release
         .asset_url
         .as_ref()
@@ -170,93 +166,14 @@ pub async fn download_update(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
         .collect();
-    let response = client
-        .get(url)
-        .header("User-Agent", format!("Quilldown/{VERSION}"))
-        .send()
-        .await
-        .map_err(|e| format!("下载失败：{e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", response.status().as_u16()));
-    }
-    let bytes = response.bytes().await.map_err(|e| format!("下载中断：{e}"))?;
+    let user_agent = format!("Quilldown/{VERSION}");
+    let bytes = crate::system::http_get(url, &[("User-Agent", user_agent.as_str())], 300).map_err(|e| match e.status {
+        Some(code) => format!("下载失败：HTTP {code}"),
+        None => format!("下载失败：{}", e.message),
+    })?;
     std::fs::create_dir_all(updates_dir).map_err(|e| e.to_string())?;
     let path = updates_dir.join(safe);
     std::fs::write(&path, &bytes).map_err(|e| format!("保存更新包失败：{e}"))?;
-    Ok(path)
-}
-
-/// Convenience wrapper used by the app: check the official repository.
-pub async fn check_official(client: &reqwest::Client) -> Result<CheckOutcome, String> {
-    check_for_update(client, REPO_OWNER, REPO_NAME, VERSION).await
-}
-
-// ---------------------------------------------------------------------------
-// Blocking variants. The desktop shell runs these on a plain OS thread so the
-// UI thread never owns a network runtime.
-// ---------------------------------------------------------------------------
-
-pub fn check_for_update_blocking(
-    client: &reqwest::blocking::Client,
-    owner: &str,
-    repo: &str,
-    current: &str,
-) -> Result<CheckOutcome, String> {
-    let url = latest_release_url(owner, repo);
-    let response = client
-        .get(&url)
-        .header("User-Agent", format!("Quilldown/{current}"))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .map_err(|e| format!("无法连接 GitHub：{e}"))?;
-    let status = response.status();
-    if status.as_u16() == 404 {
-        return Ok(CheckOutcome::NoRelease);
-    }
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err("GitHub API 请求过于频繁，请稍后再试".into());
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub 返回了错误状态：HTTP {}", status.as_u16()));
-    }
-    let body = response.text().map_err(|e| e.to_string())?;
-    parse_release(&body, current)
-}
-
-pub fn check_official_blocking(client: &reqwest::blocking::Client) -> Result<CheckOutcome, String> {
-    check_for_update_blocking(client, REPO_OWNER, REPO_NAME, VERSION)
-}
-
-pub fn download_update_blocking(
-    client: &reqwest::blocking::Client,
-    release: &ReleaseInfo,
-    updates_dir: &Path,
-) -> Result<PathBuf, String> {
-    let url = release
-        .asset_url
-        .as_ref()
-        .ok_or_else(|| "该版本没有可下载的安装包".to_string())?;
-    let name = release
-        .asset_name
-        .as_deref()
-        .unwrap_or("Quilldown-update.zip");
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
-        .collect();
-    let mut response = client
-        .get(url)
-        .header("User-Agent", format!("Quilldown/{VERSION}"))
-        .send()
-        .map_err(|e| format!("下载失败：{e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", response.status().as_u16()));
-    }
-    std::fs::create_dir_all(updates_dir).map_err(|e| e.to_string())?;
-    let path = updates_dir.join(safe);
-    let mut file = std::fs::File::create(&path).map_err(|e| format!("保存更新包失败：{e}"))?;
-    std::io::copy(&mut response, &mut file).map_err(|e| format!("下载中断：{e}"))?;
     Ok(path)
 }
 
@@ -337,15 +254,36 @@ mod live_tests {
     #[test]
     #[ignore]
     fn live_github_check() {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .unwrap();
-        match check_official_blocking(&client) {
+        match check_official() {
             Ok(CheckOutcome::UpToDate { latest }) => println!("up to date, latest={latest}"),
             Ok(CheckOutcome::Available(info)) => println!("update available: {}", info.version),
             Ok(CheckOutcome::NoRelease) => println!("no release published yet"),
             Err(e) => panic!("check failed: {e}"),
         }
+    }
+
+    /// Exercises WinHTTP redirect handling and asset download:
+    /// `cargo test --lib live_github_download -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_github_download() {
+        let dir = std::env::temp_dir().join("quilldown-live-download");
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = ReleaseInfo {
+            tag: "v0.1.0".into(),
+            version: "0.1.0".into(),
+            name: "Quilldown v0.1.0".into(),
+            notes: String::new(),
+            html_url: "https://github.com/Sohoad/quilldown/releases/tag/v0.1.0".into(),
+            published_at: String::new(),
+            asset_name: Some("Quilldown-v0.1.0-windows-x64-portable.zip".into()),
+            asset_url: Some("https://github.com/Sohoad/quilldown/releases/download/v0.1.0/Quilldown-v0.1.0-windows-x64-portable.zip".into()),
+            asset_size: None,
+        };
+        let path = download_update_asset(&info, &dir).expect("download");
+        let len = std::fs::metadata(&path).unwrap().len();
+        println!("downloaded {} bytes to {}", len, path.display());
+        assert!(len > 1_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

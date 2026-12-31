@@ -5,3 +5,5 @@
 *.pdb
 
 .workbuddy-ai/
+/tools/
+*.log

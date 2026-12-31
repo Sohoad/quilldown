@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::component::input::{Editor, GutterStyle, Redo, Undo};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Icon, TitleBar, h_flex, h_resizable, resizable_panel, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use quilldown::format::DocKind;
@@ -935,8 +935,7 @@ impl Workspace {
         let large = d.is_large;
         let pending = d.preview_pending;
         v_flex()
-            .flex_1()
-            .h_full()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .rounded(px(16.))
@@ -972,7 +971,7 @@ impl Workspace {
                                 .child("正在同步预览…"),
                         )
                     })
-                    .when(large, |e| e.child(pill("大文件模式", p.warn_soft, p.warn))),
+                    .when(large, |e| e.child(pill("大文件 · 已关闭自动换行", p.warn_soft, p.warn))),
             )
             .child(
                 div()
@@ -1021,8 +1020,7 @@ impl Workspace {
         };
         let large = d.is_large;
         v_flex()
-            .flex_1()
-            .h_full()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .rounded(px(16.))
@@ -1049,13 +1047,47 @@ impl Workspace {
                             .child("预览"),
                     )
                     .child(pill(format_label, p.glass_soft, p.text_muted))
+                    .when(d.chunked_preview && d.preview_chunks.len() > 1, |e| {
+                        let nav_prev = doc.clone();
+                        let nav_next = doc.clone();
+                        let total = d.preview_chunks.len();
+                        let current = d.preview_chunk + 1;
+                        e.child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .child(
+                                    mini_button("prev-chunk", IconName::ChevronLeft, p).on_click(cx.listener(
+                                        move |_this, _, _, cx| {
+                                            nav_prev.update(cx, |doc, cx| doc.step_preview_chunk(-1, cx));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(4.))
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted)
+                                        .child(format!("分块 {current} / {total}")),
+                                )
+                                .child(
+                                    mini_button("next-chunk", IconName::ChevronRight, p).on_click(cx.listener(
+                                        move |_this, _, _, cx| {
+                                            nav_next.update(cx, |doc, cx| doc.step_preview_chunk(1, cx));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
                     .child(div().flex_1())
-                    .when(large, |e| {
+                    .when(large && d.chunked_preview, |e| {
                         e.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(p.text_faint)
-                                .child("按块虚拟渲染"),
+                                .child("分块渲染 · 每块按需排版"),
                         )
                     }),
             )
@@ -1188,19 +1220,57 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_body(&mut self, p: &Palette, s: &AppSettings, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(
+        &mut self,
+        p: &Palette,
+        s: &AppSettings,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.docs.is_empty() {
             return self.render_empty(p, cx);
         }
         let doc = self.docs[self.active].clone();
-        let mut body = h_flex().flex_1().min_h_0().w_full().gap(px(10.)).p(px(10.));
-        if self.mode != ViewMode::Preview {
-            body = body.child(self.render_editor_pane(&doc, p, s, cx));
+        match self.mode {
+            ViewMode::Edit => h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(10.))
+                .child(self.render_editor_pane(&doc, p, s, cx))
+                .into_any_element(),
+            ViewMode::Preview => h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(10.))
+                .child(self.render_preview_pane(&doc, p, s, cx))
+                .into_any_element(),
+            ViewMode::Split => {
+                let viewport_w = window.viewport_size().width.as_f32();
+                let initial_left = (viewport_w * 0.5 - 18.0).clamp(320.0, 2400.0);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(10.))
+                    .child(
+                        h_resizable("quilldown-split")
+                            .child(
+                                resizable_panel()
+                                    .size(px(initial_left))
+                                    .size_range(px(300.)..px(3200.))
+                                    .child(self.render_editor_pane(&doc, p, s, cx)),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(300.)..px(3200.))
+                                    .child(self.render_preview_pane(&doc, p, s, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }
         }
-        if self.mode != ViewMode::Edit {
-            body = body.child(self.render_preview_pane(&doc, p, s, cx));
-        }
-        body.into_any_element()
     }
 
     fn render_statusbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2365,7 +2435,7 @@ impl Render for Workspace {
                     .size_full()
                     .child(self.render_titlebar(&p, cx))
                     .child(self.render_tab_strip(&p, window, cx))
-                    .child(self.render_body(&p, &settings, cx))
+                    .child(self.render_body(&p, &settings, window, cx))
                     .child(self.render_statusbar(&p, cx)),
             );
 
@@ -2777,6 +2847,20 @@ fn shortcut_row(label: &str, keys: &str, p: &Palette) -> Div {
                 .text_color(p.text)
                 .child(keys.to_string()),
         )
+}
+
+fn mini_button(id: &'static str, icon: IconName, p: &Palette) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .size(px(22.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .text_color(p.text_muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.glass_hover).text_color(p.text))
+        .child(Icon::new(icon).size(px(13.)))
 }
 
 fn icon_for_kind(kind: DocKind) -> IconName {

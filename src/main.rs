@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 mod document;
@@ -6,7 +8,7 @@ mod theme;
 mod workspace;
 
 use document::Document;
-use gpui_kit::assets::AllAssets;
+use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use model::AppModel;
@@ -22,6 +24,32 @@ use workspace::{
 pub struct GlobalModel(pub Entity<AppModel>);
 
 impl Global for GlobalModel {}
+
+// The default component bundle already carries the common icons. Only the
+// handful Quilldown adds on top is embedded, which keeps the portable exe slim.
+icon_assets!(
+    ExtraIcons,
+    [Columns2, FileCode, FilePlus, Keyboard, Pencil, Shield, Sparkles, SquarePen, Table]
+);
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
 
 fn window_options(cx: &mut App, model: &Entity<AppModel>) -> WindowOptions {
     let s = model.read(cx).settings.clone();
@@ -155,7 +183,7 @@ fn main() {
         .filter(|p: &PathBuf| p.exists())
         .collect();
 
-    application().with_assets(AllAssets).run(move |cx| {
+    application().with_assets(AppAssets).run(move |cx| {
         init(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewTab, Some("Workspace")),
