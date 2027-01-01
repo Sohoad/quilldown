@@ -18,10 +18,10 @@ pub const REPO_NAME: &str = "quilldown";
 pub const REPO_URL: &str = "https://github.com/Sohoad/quilldown";
 pub const RELEASES_URL: &str = "https://github.com/Sohoad/quilldown/releases";
 
-/// Files larger than this switch the editor into large-document mode: a
-/// longer preview debounce and a quieter status bar. The editor and preview
-/// stay fully usable; only redundant re-parsing is avoided.
+/// Files larger than this use a longer preview debounce and open the editor
+/// without soft wrap (long table rows would otherwise be wrapped on every
+/// frame). Rendering stays fully virtualised, so nothing visible changes.
 pub const LARGE_FILE_BYTES: usize = 512 * 1024;
-/// Above this size the preview follows the caret less eagerly and opens in
-/// source-first layout when the document is loaded.
+/// Above this size the preview debounce grows again so a burst of typing on
+/// a multi-megabyte document queues at most one rebuild.
 pub const HUGE_FILE_BYTES: usize = 3 * 1024 * 1024;

@@ -2,8 +2,8 @@
 //! tracking. Documents are shared entities, which is what lets a dragged tab
 //! move to a new window without copying text.
 
+use crate::preview::PreviewModel;
 use gpui_kit::component::input::{CompletionMenuOptions, EditorState, InputEvent, TabSize};
-use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use quilldown::completion;
 use quilldown::format::{self, DocKind, PreviewFormat};
@@ -39,7 +39,7 @@ pub struct Document {
     pub kind: DocKind,
     pub preview_format: PreviewFormat,
     pub editor: Entity<EditorState>,
-    pub preview: Entity<TextViewState>,
+    pub preview: Entity<PreviewModel>,
     pub dirty: bool,
     pub revision: u64,
     saved_hash: u64,
@@ -47,13 +47,6 @@ pub struct Document {
     pub bytes: usize,
     pub is_large: bool,
     pub is_huge: bool,
-    /// Large documents open in source-first mode and only build the full
-    /// preview when the user actually shows it.
-    pub preview_loaded: bool,
-    /// Preview source split into layout-friendly chunks for large documents.
-    pub preview_chunks: Vec<String>,
-    pub preview_chunk: usize,
-    pub chunked_preview: bool,
     pub preview_pending: bool,
     pub last_error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -112,12 +105,11 @@ impl Document {
         let initial_stats = stats::stats(text);
         let hash = hash_text(text);
         let is_large = bytes >= LARGE_FILE_BYTES;
-        // Large files do not pay for a preview until the user opens one:
-        // a single table with thousands of rows can take seconds to lay out,
-        // so the preview starts empty and is built on demand.
-        let seed: &str = if is_large { "" } else { text };
-        let (preview_format, preview_src) = format::preview_source(kind, path.as_deref(), seed);
-        let preview_loaded = !is_large;
+        let (preview_format, preview_chunks) = format::preview_chunks(kind, path.as_deref(), text);
+        let preview_base = path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(settings::data_dir);
         let language = kind.language(path.as_deref());
         let id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
 
@@ -144,11 +136,10 @@ impl Document {
             });
 
             let preview = cx.new(|cx| {
-                let state = match preview_format {
-                    PreviewFormat::Markdown => TextViewState::markdown(&preview_src, cx),
-                    PreviewFormat::Html => TextViewState::html(&preview_src, cx),
-                };
-                state.scrollable(true).selectable(true)
+                let weak = cx.entity().downgrade();
+                let mut model = PreviewModel::new(preview_format, preview_base.clone(), weak);
+                model.set_content(preview_format, preview_base, preview_chunks, cx);
+                model
             });
 
             let sub = cx.subscribe_in(&editor, &*window, |doc: &mut Document, _, event, window, cx| {
@@ -172,10 +163,6 @@ impl Document {
                 bytes,
                 is_large,
                 is_huge: bytes >= HUGE_FILE_BYTES,
-                preview_loaded,
-                preview_chunks: Vec::new(),
-                preview_chunk: 0,
-                chunked_preview: false,
                 preview_pending: false,
                 last_error: None,
                 _subscriptions: vec![sub],
@@ -210,8 +197,8 @@ impl Document {
     }
 
     /// Recompute statistics and push the latest text into the preview.
-    /// `TextViewState::set_text` parses large replacements on a background
-    /// thread, appends incrementally, and virtualizes blocks when scrolling.
+    /// `PreviewModel` re-parses only the chunks whose source changed and keeps
+    /// the scroll position while typing.
     pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let value = self.editor.read(cx).value();
         let text: &str = value.as_ref();
@@ -220,75 +207,20 @@ impl Document {
         self.bytes = text.len();
         self.is_large = self.bytes >= LARGE_FILE_BYTES;
         self.is_huge = self.bytes >= HUGE_FILE_BYTES;
-        if self.preview_loaded {
-            self.push_preview(text, cx);
-        }
+        self.push_preview(text, cx);
         self.preview_pending = false;
         cx.notify();
     }
 
-    /// Build the full preview for a large document the first time the user
-    /// switches to a layout that shows it.
-    pub fn ensure_preview_loaded(&mut self, cx: &mut Context<Self>) {
-        if !self.preview_loaded {
-            self.preview_loaded = true;
-            self.refresh_preview(cx);
-        }
-    }
-
+    /// Push the latest text into the virtualised preview. Unchanged chunks
+    /// keep their parsed state, so typing only re-parses the edited region.
     fn push_preview(&mut self, text: &str, cx: &mut Context<Self>) {
         let path = self.path.clone();
-        let (fmt, chunks, chunked) = if self.is_large {
-            let (fmt, full) = format::preview_source(self.kind, path.as_deref(), text);
-            let chunks = match self.kind {
-                DocKind::Markdown | DocKind::Mdx | DocKind::PlainText => {
-                    format::chunk_markdown(text, format::PREVIEW_CHUNK_BYTES)
-                }
-                DocKind::Html => format::chunk_lines(text, format::PREVIEW_CHUNK_BYTES),
-                DocKind::Code | DocKind::Config | DocKind::Log => format::chunk_fenced_code(
-                    self.kind.language(path.as_deref()),
-                    text,
-                    format::PREVIEW_CHUNK_BYTES,
-                ),
-                DocKind::Csv => vec![full],
-            };
-            (fmt, chunks, true)
-        } else {
-            let (fmt, source) = format::preview_source(self.kind, path.as_deref(), text);
-            (fmt, vec![source], false)
-        };
-        self.preview_chunks = chunks;
-        self.chunked_preview = chunked;
-        if self.preview_chunk >= self.preview_chunks.len() {
-            self.preview_chunk = 0;
-        }
-        let source = self.preview_chunks.get(self.preview_chunk).cloned().unwrap_or_default();
-        if fmt != self.preview_format {
-            self.preview_format = fmt;
-            self.preview = cx.new(|cx| {
-                let state = match fmt {
-                    PreviewFormat::Markdown => TextViewState::markdown(&source, cx),
-                    PreviewFormat::Html => TextViewState::html(&source, cx),
-                };
-                state.scrollable(true).selectable(true)
-            });
-        } else {
-            self.preview.update(cx, |state, cx| {
-                state.set_text(&source, cx);
-            });
-        }
-    }
-
-    /// Move to another preview chunk (large documents only), wrapping around.
-    pub fn step_preview_chunk(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.preview_chunks.len() <= 1 {
-            return;
-        }
-        let n = self.preview_chunks.len() as isize;
-        self.preview_chunk = (self.preview_chunk as isize + delta).rem_euclid(n) as usize;
-        let source = self.preview_chunks[self.preview_chunk].clone();
-        self.preview.update(cx, |state, cx| state.set_text(&source, cx));
-        cx.notify();
+        let base = self.base_dir();
+        let (fmt, chunks) = format::preview_chunks(self.kind, path.as_deref(), text);
+        self.preview_format = fmt;
+        self.preview
+            .update(cx, |preview, cx| preview.set_content(fmt, base, chunks, cx));
     }
 
     pub fn apply_settings(&mut self, s: &AppSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -302,6 +234,7 @@ impl Document {
             editor.lsp_mut().completion_provider = provider;
             cx.notify();
         });
+        self.preview.update(cx, |preview, cx| preview.on_style_changed(cx));
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -344,12 +277,7 @@ impl Document {
         self.is_huge = self.bytes >= HUGE_FILE_BYTES;
         self.last_error = None;
         if kind_changed {
-            if self.preview_loaded {
-                self.push_preview(&text, cx);
-            } else {
-                self.preview_loaded = true;
-                self.refresh_preview(cx);
-            }
+            self.push_preview(&text, cx);
         }
         cx.notify();
         Ok(())

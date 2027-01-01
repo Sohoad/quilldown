@@ -62,6 +62,10 @@ pub struct AppSettings {
     /// Suggest Markdown snippets while typing.
     #[serde(default = "d_true")]
     pub completion_enabled: bool,
+    /// Render the highlighted snippet at its real preview size next to the
+    /// caret while the completion menu is open.
+    #[serde(default = "d_true")]
+    pub completion_preview: bool,
     /// Register Quilldown in the current user's Run key.
     pub auto_start: bool,
     /// Register Quilldown under "Open with" for common text extensions.
@@ -87,6 +91,7 @@ impl Default for AppSettings {
             word_wrap: true,
             show_line_numbers: true,
             completion_enabled: true,
+            completion_preview: true,
             auto_start: false,
             context_menu: false,
             auto_check_update: true,
@@ -262,6 +267,7 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.theme, ThemePref::System);
         assert!(s.word_wrap);
+        assert!(s.completion_preview);
         assert!(s.auto_check_update);
         assert!(!s.auto_start);
         assert!(!s.context_menu);

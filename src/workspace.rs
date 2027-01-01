@@ -3,11 +3,12 @@
 
 use crate::document::Document;
 use crate::model::{AppModel, UpdateState};
+use crate::preview::resolve_image;
 use crate::theme::{self, Palette};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::component::input::{Editor, GutterStyle, Redo, Undo};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, TitleBar, h_flex, h_resizable, resizable_panel, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -107,6 +108,13 @@ pub struct Workspace {
     applied_dark: Option<bool>,
     applied_settings: Option<AppSettings>,
     last_window_title: String,
+    /// Floating card that renders the highlighted Markdown snippet at its
+    /// real preview size (the "指令实时预览" feature).
+    completion_card: Entity<TextViewState>,
+    completion_card_text: String,
+    completion_card_detail: String,
+    completion_sel: usize,
+    completion_sig: (u64, String),
     _model_obs: Subscription,
     _doc_obs: Vec<Subscription>,
 }
@@ -126,10 +134,19 @@ impl Workspace {
         let obs = cx.observe(&model, |_, _, cx| cx.notify());
         let mut doc_obs = Vec::new();
         for doc in &docs {
-            doc_obs.push(cx.observe(doc, |_, _, cx| cx.notify()));
+            doc_obs.push(cx.observe(doc, |ws: &mut Workspace, _, cx| {
+                ws.sync_completion_preview(cx);
+                cx.notify();
+            }));
+            let editor = doc.read(cx).editor.clone();
+            doc_obs.push(cx.observe(&editor, |ws: &mut Workspace, _, cx| {
+                ws.sync_completion_preview(cx);
+                cx.notify();
+            }));
             let preview = doc.read(cx).preview.clone();
             doc_obs.push(cx.observe(&preview, |_, _, cx| cx.notify()));
         }
+        let completion_card = cx.new(|cx| TextViewState::markdown("", cx));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             let dirty = weak
@@ -146,22 +163,11 @@ impl Workspace {
         } else {
             active.min(docs.len() - 1)
         };
-        // Large documents start in source-first layout so opening them stays
-        // light; the preview is one click away and loads on demand.
-        let mode = if docs
-            .get(active)
-            .map(|d| d.read(cx).is_large)
-            .unwrap_or(false)
-        {
-            ViewMode::Edit
-        } else {
-            ViewMode::Split
-        };
         Self {
             model,
             docs,
             active,
-            mode,
+            mode: ViewMode::Split,
             settings_open: false,
             section: SettingsSection::Appearance,
             tab_drag: None,
@@ -172,6 +178,11 @@ impl Workspace {
             applied_dark: None,
             applied_settings: Some(settings),
             last_window_title: String::new(),
+            completion_card,
+            completion_card_text: String::new(),
+            completion_card_detail: String::new(),
+            completion_sel: 0,
+            completion_sig: (0, String::new()),
             _model_obs: obs,
             _doc_obs: doc_obs,
         }
@@ -221,16 +232,104 @@ impl Workspace {
     // File commands
     // ------------------------------------------------------------------
 
-    fn ensure_active_preview(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.active_doc() {
-            doc.update(cx, |doc, cx| doc.ensure_preview_loaded(cx));
+    fn watch_doc(&mut self, doc: &Entity<Document>, cx: &mut Context<Self>) {
+        self._doc_obs.push(cx.observe(doc, |ws: &mut Workspace, _, cx| {
+            ws.sync_completion_preview(cx);
+            cx.notify();
+        }));
+        let editor = doc.read(cx).editor.clone();
+        self._doc_obs.push(cx.observe(&editor, |ws: &mut Workspace, _, cx| {
+            ws.sync_completion_preview(cx);
+            cx.notify();
+        }));
+        let preview = doc.read(cx).preview.clone();
+        self._doc_obs.push(cx.observe(&preview, |_, _, cx| cx.notify()));
+    }
+
+    /// Keep the floating directive preview in sync with the completion menu:
+    /// reset to the first candidate whenever the menu content changes, and
+    /// render the highlighted snippet as real Markdown.
+    fn sync_completion_preview(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings(cx);
+        let info = if settings.completion_enabled && settings.completion_preview {
+            self.active_doc().and_then(|doc| {
+                let d = doc.read(cx);
+                let editor = d.editor.read(cx);
+                let menu = editor.completion_menu_state();
+                if menu.open && !menu.items.is_empty() {
+                    Some((menu.revision(), menu.query.clone(), menu.items.clone()))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        match info {
+            Some((revision, query, items)) => {
+                if self.completion_sig.0 != revision || self.completion_sig.1 != query {
+                    self.completion_sig = (revision, query);
+                    self.completion_sel = 0;
+                }
+                let sel = self.completion_sel.min(items.len() - 1);
+                self.completion_sel = sel;
+                let item = &items[sel];
+                let source = quilldown::completion::preview_for_completion(item);
+                let detail = item.detail.clone().unwrap_or_default();
+                if self.completion_card_text != source || self.completion_card_detail != detail {
+                    self.completion_card_text = source.clone();
+                    self.completion_card_detail = detail;
+                    self.completion_card
+                        .update(cx, |state, cx| state.set_text(&source, cx));
+                }
+            }
+            None => {
+                if !self.completion_card_text.is_empty() {
+                    self.completion_card_text.clear();
+                    self.completion_card_detail.clear();
+                    self.completion_card
+                        .update(cx, |state, cx| state.set_text("", cx));
+                }
+            }
         }
     }
 
-    fn watch_doc(&mut self, doc: &Entity<Document>, cx: &mut Context<Self>) {
-        self._doc_obs.push(cx.observe(doc, |_, _, cx| cx.notify()));
-        let preview = doc.read(cx).preview.clone();
-        self._doc_obs.push(cx.observe(&preview, |_, _, cx| cx.notify()));
+    /// Arrow keys move the completion menu selection; mirror that in the
+    /// directive preview without consuming the key (the editor still handles
+    /// it and confirms / dismisses the menu as usual).
+    fn on_capture_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.settings(cx);
+        if !(settings.completion_enabled && settings.completion_preview) {
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let count = {
+            let d = doc.read(cx);
+            let editor = d.editor.read(cx);
+            let menu = editor.completion_menu_state();
+            if menu.open { menu.items.len() } else { 0 }
+        };
+        if count == 0 {
+            return;
+        }
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let changed = match key.as_str() {
+            "up" => {
+                self.completion_sel = (self.completion_sel + count - 1) % count;
+                true
+            }
+            "down" => {
+                self.completion_sel = (self.completion_sel + 1) % count;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.sync_completion_preview(cx);
+            cx.notify();
+        }
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -285,13 +384,9 @@ impl Workspace {
                 Ok(doc) => {
                     let settings = self.settings(cx);
                     doc.update(cx, |doc, cx| doc.apply_settings(&settings, window, cx));
-                    let large = doc.read(cx).is_large;
                     self.watch_doc(&doc, cx);
                     self.docs.push(doc);
                     self.active = self.docs.len() - 1;
-                    if large {
-                        self.mode = ViewMode::Edit;
-                    }
                     self.model.update(cx, |m, _| m.remember_file(&path));
                 }
                 Err(e) => self.show_notice(e, NoticeKind::Error, cx),
@@ -783,7 +878,6 @@ impl Workspace {
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.mode = ViewMode::Split;
-                                    this.ensure_active_preview(cx);
                                     this.focus_active(window, cx);
                                     cx.notify();
                                 })),
@@ -792,7 +886,6 @@ impl Workspace {
                                 mode_button("mode-preview", IconName::Eye, "预览", mode == ViewMode::Preview, p)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mode = ViewMode::Preview;
-                                        this.ensure_active_preview(cx);
                                         cx.notify();
                                     })),
                             ),
@@ -932,8 +1025,13 @@ impl Workspace {
         let d = doc.read(cx);
         let editor = d.editor.clone();
         let kind = d.kind;
-        let large = d.is_large;
         let pending = d.preview_pending;
+        let base_dir = d.base_dir();
+        let menu_open = d.editor.read(cx).completion_menu_state().open;
+        let show_completion_preview = s.completion_enabled
+            && s.completion_preview
+            && menu_open
+            && !self.completion_card_text.is_empty();
         v_flex()
             .size_full()
             .min_w_0()
@@ -970,11 +1068,11 @@ impl Workspace {
                                 .text_color(p.text_faint)
                                 .child("正在同步预览…"),
                         )
-                    })
-                    .when(large, |e| e.child(pill("大文件 · 已关闭自动换行", p.warn_soft, p.warn))),
+                    }),
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -999,6 +1097,64 @@ impl Workspace {
                                     .with_line_number_font_family(theme::MONO_FONT)
                                     .with_line_number_font_size(px((s.editor_font_size - 2.0).max(10.0))),
                             ),
+                    )
+                    .when(show_completion_preview, |e| {
+                        e.child(self.render_completion_card(p, s, &base_dir))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_completion_card(&self, p: &Palette, s: &AppSettings, base: &PathBuf) -> AnyElement {
+        let base = base.clone();
+        div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(16.))
+            .w(px(340.))
+            .rounded(px(14.))
+            .bg(p.glass_strong)
+            .border_1()
+            .border_color(p.border)
+            .shadow(vec![BoxShadow::new(px(0.), px(10.), p.shadow).blur_radius(px(30.))])
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .gap(px(6.))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(Icon::new(IconName::Sparkles).size(px(12.)).text_color(p.accent))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_muted)
+                            .child("指令预览"),
+                    )
+                    .child(div().flex_1())
+                    .when(!self.completion_card_detail.is_empty(), |e| {
+                        e.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.text_faint)
+                                .child(self.completion_card_detail.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .max_h(px(240.))
+                    .overflow_hidden()
+                    .child(
+                        TextView::new(&self.completion_card)
+                            .scrollable(false)
+                            .text_size(px(s.preview_font_size))
+                            .image_source(move |uri| resolve_image(uri, &base)),
                     ),
             )
             .into_any_element()
@@ -1013,12 +1169,10 @@ impl Workspace {
     ) -> AnyElement {
         let d = doc.read(cx);
         let preview = d.preview.clone();
-        let base = d.base_dir();
         let format_label = match d.preview_format {
             quilldown::format::PreviewFormat::Markdown => "实时渲染",
             quilldown::format::PreviewFormat::Html => "HTML 渲染",
         };
-        let large = d.is_large;
         v_flex()
             .size_full()
             .min_w_0()
@@ -1047,49 +1201,7 @@ impl Workspace {
                             .child("预览"),
                     )
                     .child(pill(format_label, p.glass_soft, p.text_muted))
-                    .when(d.chunked_preview && d.preview_chunks.len() > 1, |e| {
-                        let nav_prev = doc.clone();
-                        let nav_next = doc.clone();
-                        let total = d.preview_chunks.len();
-                        let current = d.preview_chunk + 1;
-                        e.child(
-                            h_flex()
-                                .gap(px(2.))
-                                .items_center()
-                                .child(
-                                    mini_button("prev-chunk", IconName::ChevronLeft, p).on_click(cx.listener(
-                                        move |_this, _, _, cx| {
-                                            nav_prev.update(cx, |doc, cx| doc.step_preview_chunk(-1, cx));
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(4.))
-                                        .text_size(px(11.))
-                                        .text_color(p.text_muted)
-                                        .child(format!("分块 {current} / {total}")),
-                                )
-                                .child(
-                                    mini_button("next-chunk", IconName::ChevronRight, p).on_click(cx.listener(
-                                        move |_this, _, _, cx| {
-                                            nav_next.update(cx, |doc, cx| doc.step_preview_chunk(1, cx));
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(large && d.chunked_preview, |e| {
-                        e.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(p.text_faint)
-                                .child("分块渲染 · 每块按需排版"),
-                        )
-                    }),
+                    .child(div().flex_1()),
             )
             .child(
                 div()
@@ -1097,16 +1209,7 @@ impl Workspace {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(
-                        TextView::new(&preview)
-                            .scrollable(true)
-                            .selectable(true)
-                            .size_full()
-                            .px(px(26.))
-                            .py(px(18.))
-                            .text_size(px(s.preview_font_size))
-                            .image_source(move |uri| resolve_image(uri, &base)),
-                    ),
+                    .child(preview.read(cx).render_view(s.preview_font_size)),
             )
             .into_any_element()
     }
@@ -1288,26 +1391,6 @@ impl Workspace {
                         .text_color(if d.dirty { p.warn } else { p.success })
                         .child(if d.dirty { "未保存" } else { "已保存" }),
                 );
-            if d.is_large {
-                left = left.child(dot_sep(p)).child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(5.))
-                        .bg(p.warn_soft)
-                        .text_color(p.warn)
-                        .child(format!(
-                            "大文件 · {}",
-                            if !d.preview_loaded {
-                                "预览按需加载"
-                            } else if d.bytes >= quilldown::HUGE_FILE_BYTES {
-                                "增量预览"
-                            } else {
-                                "分块渲染"
-                            }
-                        )),
-                );
-            }
             right = right
                 .child(div().child(format!("{} 字", d.stats.words)))
                 .child(dot_sep(p))
@@ -1643,6 +1726,7 @@ impl Workspace {
     fn settings_editor(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.settings(cx);
         let completion = s.completion_enabled;
+        let completion_preview = s.completion_preview;
         let wrap = s.word_wrap;
         v_flex()
             .gap(px(14.))
@@ -1655,6 +1739,17 @@ impl Workspace {
                         toggle("toggle-completion", completion, p).on_click(cx.listener(|this, _, _, cx| {
                             let v = this.settings(cx).completion_enabled;
                             this.mutate_settings(|s| s.completion_enabled = !v, cx)
+                        })),
+                    ))
+                    .child(divider(p))
+                    .child(settings_row(
+                        "指令实时预览",
+                        "输入 #、-、** 等指令时，在编辑区右下角按实际排版大小预览将要插入的效果；↑↓ 切换候选会同步更新预览",
+                        p,
+                        toggle("toggle-completion-preview", completion_preview, p).on_click(cx.listener(|this, _, _, cx| {
+                            let v = this.settings(cx).completion_preview;
+                            this.mutate_settings(|s| s.completion_preview = !v, cx);
+                            this.sync_completion_preview(cx);
                         })),
                     ))
                     .child(divider(p))
@@ -2343,9 +2438,6 @@ impl Workspace {
         } else {
             ViewMode::Split
         };
-        if self.mode == ViewMode::Split {
-            self.ensure_active_preview(cx);
-        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -2406,6 +2498,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .capture_key_down(cx.listener(Self::on_capture_key))
             // Ambient glass glows behind the panes (layered falloff instead of
             // hard-edged circles, so the glass has something soft to refract).
             .child(
@@ -2849,20 +2942,6 @@ fn shortcut_row(label: &str, keys: &str, p: &Palette) -> Div {
         )
 }
 
-fn mini_button(id: &'static str, icon: IconName, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .size(px(22.))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .text_color(p.text_muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(p.glass_hover).text_color(p.text))
-        .child(Icon::new(icon).size(px(13.)))
-}
-
 fn icon_for_kind(kind: DocKind) -> IconName {
     match kind {
         DocKind::Markdown | DocKind::Mdx => IconName::FileText,
@@ -2882,24 +2961,4 @@ fn preview_notes(notes: &str, max_chars: usize) -> String {
         out.push_str("…");
         out
     }
-}
-
-fn resolve_image(uri: &SharedUri, base: &PathBuf) -> ImageSource {
-    let s = uri.to_string();
-    if s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("data:")
-        || s.starts_with("file:")
-        || s.starts_with("asset:")
-    {
-        return uri.clone().into();
-    }
-    let raw = s.trim();
-    let path = PathBuf::from(raw);
-    let full = if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    };
-    ImageSource::from(full)
 }

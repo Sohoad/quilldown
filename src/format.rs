@@ -263,6 +263,34 @@ pub fn preview_source(kind: DocKind, path: Option<&Path>, text: &str) -> (Previe
     }
 }
 
+/// Split a document into preview chunks: the source handed to each
+/// independently laid-out `TextView` of the virtualised preview.
+pub fn preview_chunks(kind: DocKind, path: Option<&Path>, text: &str) -> (PreviewFormat, Vec<String>) {
+    let (fmt, source) = preview_source(kind, path, text);
+    let chunks = match kind {
+        DocKind::Markdown | DocKind::Mdx | DocKind::PlainText => {
+            if source.len() <= PREVIEW_CHUNK_BYTES {
+                vec![source]
+            } else {
+                chunk_markdown(&source, PREVIEW_CHUNK_BYTES)
+            }
+        }
+        DocKind::Html => {
+            if source.len() <= PREVIEW_CHUNK_BYTES {
+                vec![source]
+            } else {
+                chunk_lines(&source, PREVIEW_CHUNK_BYTES)
+            }
+        }
+        // CSV previews are already a capped table; keep them in one block.
+        DocKind::Csv => vec![source],
+        DocKind::Code | DocKind::Config | DocKind::Log => {
+            chunk_fenced_code(kind.language(path), text, PREVIEW_CHUNK_BYTES)
+        }
+    };
+    (fmt, chunks)
+}
+
 /// Wrap `text` in a backtick fence longer than any run inside it, so embedded
 /// fences cannot break out.
 pub fn fenced_code(lang: &str, text: &str) -> String {
@@ -387,7 +415,7 @@ fn parse_delimited(text: &str, delimiter: char, max_rows: usize) -> Vec<Vec<Stri
 /// Target size for one preview chunk of a large document. Keeping chunks
 /// small bounds the number of table rows / inline runs a single layout pass
 /// has to measure, so opening or scrolling a preview stays responsive.
-pub const PREVIEW_CHUNK_BYTES: usize = 20_000;
+pub const PREVIEW_CHUNK_BYTES: usize = 24_000;
 
 fn fence_marker(line: &str) -> Option<(char, usize)> {
     let t = line.trim_start();

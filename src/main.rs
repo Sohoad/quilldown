@@ -4,6 +4,7 @@ extern crate gpui_kit as gpui;
 
 mod document;
 mod model;
+mod preview;
 mod theme;
 mod workspace;
 

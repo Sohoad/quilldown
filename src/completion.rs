@@ -142,6 +142,57 @@ fn match_snippets(prefix: &str, query: &str) -> Vec<(&'static Snippet, String)> 
     out
 }
 
+/// Markdown used by the directive preview card for a completion candidate.
+/// Headings are shown at their real preview size, code fences are filled with
+/// a short sample, and blocks that render to nothing (comments, `<details>`)
+/// fall back to a readable hint.
+pub fn preview_for_item(label: &str, insert: &str) -> String {
+    if let Some(rest) = insert.strip_prefix("```") {
+        let lang = rest.split(['\n', '\r']).next().unwrap_or("").trim();
+        let sample = match lang.to_ascii_lowercase().as_str() {
+            "" => "let x = 1;",
+            "rust" => "fn main() {\n    println!(\"Hello, Quilldown!\");\n}",
+            "python" => "def greet(name):\n    print(f\"Hello, {name}!\")",
+            "javascript" => "const greet = (name) => `Hello, ${name}!`;",
+            "typescript" => "const greet = (name: string) => `Hello, ${name}!`;",
+            "json" => "{\n  \"name\": \"Quilldown\"\n}",
+            "bash" => "echo \"Hello, Quilldown!\"",
+            "sql" => "SELECT name FROM documents WHERE dirty = 0;",
+            _ => "Hello, Quilldown!",
+        };
+        return format!("```{}\n{}\n```", lang.to_ascii_lowercase(), sample);
+    }
+    if insert.starts_with("$$") {
+        return "$$\nE = mc^2\n$$".to_string();
+    }
+    if insert.starts_with("<!--") {
+        return "（注释不会显示在预览里）".to_string();
+    }
+    if insert.starts_with("<details") {
+        return "折叠块：点击标题展开 / 收起内容".to_string();
+    }
+    if insert.starts_with("![") {
+        return format!("图片：`{label}`");
+    }
+    if insert.trim() == "---" {
+        return "---".to_string();
+    }
+    if insert.starts_with('|') {
+        return insert.to_string();
+    }
+    label.to_string()
+}
+
+/// Convenience wrapper that reads the insertion text off a completion item.
+pub fn preview_for_completion(item: &CompletionItem) -> String {
+    let insert = match item.text_edit.as_ref() {
+        Some(CompletionTextEdit::Edit(edit)) => edit.new_text.as_str(),
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => edit.new_text.as_str(),
+        None => item.insert_text.as_deref().unwrap_or(""),
+    };
+    preview_for_item(&item.label, insert)
+}
+
 impl CompletionProvider for MarkdownCompletionProvider {
     fn completions(
         &self,
@@ -264,4 +315,15 @@ mod tests {
         assert!(all.len() >= 10);
         assert!(all.len() <= 12);
     }
+    #[test]
+    fn preview_keeps_heading_labels_and_fills_code_fences() {
+        assert_eq!(preview_for_item("# 一级标题", "# "), "# 一级标题");
+        assert_eq!(preview_for_item("## 二级标题", "## "), "## 二级标题");
+        assert!(preview_for_item("```rust", "```rust\n\n```").starts_with("```rust\n"));
+        assert!(preview_for_item("```rust", "```rust\n\n```").contains("fn main"));
+        assert_eq!(preview_for_item("--- 分隔线", "\n---\n"), "---");
+        assert!(preview_for_item("| 表格 |", "| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |").contains("| --- |"));
+        assert_eq!(preview_for_item("<!-- 注释 -->", "<!-- 注释 -->"), "（注释不会显示在预览里）");
+    }
+
 }
